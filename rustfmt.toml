@@ -1,4 +1,10 @@
 max_width = 100
 hex_literal_case = "Lower"
+group_imports = "StdExternalCrate"
 imports_granularity = "Module"
 format_macro_matchers = true
+use_field_init_shorthand = true
+match_block_trailing_comma = true
+
+normalize_comments = true
+reorder_impl_items = true
