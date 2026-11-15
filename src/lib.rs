@@ -1,7 +1,14 @@
+
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 use std::{io, ptr};
 
+/// A token is added to the `udata` field of `kevent` and is returned by the `kqueue`.
+/// It can be used to map back to the socket.
+/// 
+/// A token counter should be unique per instance of `Poll`. The responsibility of calling
+/// [Token::incr] and keeping the token unique falls on the caller. A more mature 
+/// abstraction is in the works that relieves this burden from the user.  
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
 pub struct Token(pub usize);
 
@@ -111,9 +118,9 @@ impl Poll {
                 self.kq.as_raw_fd(),
                 changes.as_ptr(),
                 changes.len() as i32,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
                 0,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
             )
         };
 
@@ -140,9 +147,9 @@ impl Poll {
                 self.kq.as_raw_fd(),
                 changes.as_ptr(),
                 changes.len() as i32,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
                 0,
-                std::ptr::null_mut(),
+                ptr::null_mut(),
             )
         };
 
