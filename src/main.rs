@@ -1,115 +1,123 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+
+use pyro::{Events, Poll, Token};
 
 #[derive(Debug)]
+#[non_exhaustive]
 enum Connection {
-    Listener(TcpListener),
-    Stream(TcpStream),
-}
-
-#[inline]
-fn new_kevent(ident: usize, filter: i16, flags: u16) -> libc::kevent {
-    libc::kevent {
-        ident,
-        filter,
-        flags,
-        fflags: 0,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    }
-}
-
-#[inline]
-fn empty_kevent() -> libc::kevent {
-    new_kevent(0, 0, 0)
+    TcpListener(std::net::TcpListener),
+    TcpStream(std::net::TcpStream),
+    UdpSocket(std::net::UdpSocket)
 }
 
 fn process_events(
-    eventlist: &mut [libc::kevent],
-    n_events: i32,
-    registry: &mut HashMap<RawFd, Connection>,
-    changelist: &mut Vec<libc::kevent>,
-) {
-    for i in 0..n_events {
-        let event = eventlist[i as usize];
-        match event.filter {
-            libc::EVFILT_READ => {
-                let conn = registry.get_mut(&(event.ident as i32));
-                match conn {
-                    Some(Connection::Listener(listener)) => if let Ok((stream,_)) = listener.accept() {
-                            stream.set_nonblocking(true).unwrap();
-                            let event = new_kevent(
-                                stream.as_raw_fd() as usize,
-                                libc::EVFILT_READ,
-                                libc::EV_ADD | libc::EV_ENABLE,
-                            );
+    poll: &mut Poll,
+    events: &mut Events,
+    token_counter: &mut Token,
+    registry: &mut HashMap<Token, Connection>,
+) -> io::Result<()> {
 
-                            changelist.push(event);
-                            registry.insert(stream.as_raw_fd(), Connection::Stream(stream));
-                    },
-                    Some(Connection::Stream(stream)) => {
-                        let mut buf = [0u8; 1024];
-                        let n_bytes = stream.read(&mut buf);
-                        match n_bytes {
-                            Ok(0) => {
-                                registry.remove(&(event.ident as i32));
+    // A byte array to read the data from a socket
+    // allocated in the function frame and reused
+    let mut buf: [u8; 1024] = [0; 1024];
+    
+    for event in events.iter() {
+        if let Some(conn) = registry.get_mut(&Token::from(event.udata.addr())) {
+            match conn {
+                Connection::TcpListener(listener) => {
+                    let (stream, addr) = listener.accept()?;
+                    println!("received conn from addr {:?}", addr);
+
+                    let next_token = token_counter.incr();
+                    // make the tcp stream non blocking
+                    stream.set_nonblocking(true)?;
+                    // register read intreast on this stream to kqueue
+                    poll.register(next_token, stream.as_raw_fd(), libc::EVFILT_READ)?;
+                    // update the registry
+                    registry.insert(next_token, Connection::TcpStream(stream));
+                },
+                Connection::TcpStream(stream) => {
+                    // read the message from the stream
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            // Conn got disconnected
+                            // Remove from regsitry
+                            println!("Disconnected!!");
+                            registry.remove(&Token::from(event.udata.addr()));
+                        },
+                        Ok(n) => {
+                            println!("Received : {:?}", String::from_utf8_lossy(&buf[..n]))
+                        },
+                        Err(e) => match e.kind() {
+                            io::ErrorKind::WouldBlock => {},
+                            _ => {
+                                eprintln!("read error {}",e);
+                                registry.remove(&Token::from(event.udata.addr()));
                             }
-                            Ok(_) => {
-                                stream.write("Response : ".as_bytes()).unwrap();
-                                stream.write(buf.as_slice()).unwrap();
-                            }
-                            _ => {}
-                        }
+                        },
                     }
-                    _ => (),
+                },
+                Connection::UdpSocket(socket) => {
+                    match socket.recv(&mut buf) {
+                        Ok(n) => {
+                            // Received a n byte datagram
+                            println!("Udp datagram : {:?}",
+                                String::from_utf8_lossy(&buf[..n])
+                            )
+                        },
+                        Err(e) => {
+                            eprintln!("read error {}",e);
+                            registry.remove(&Token::from(event.udata.addr()));
+                        } 
+                    }
                 }
             }
-            _ => (),
         }
     }
+
+    // drain the events
+    events.clear();
+
+    Ok(())
 }
 
-fn main() {
-    let mut registry = HashMap::<RawFd, Connection>::new();
+fn main() -> io::Result<()> {
 
-    let listener = TcpListener::bind("127.0.0.1:6969").unwrap();
-    listener
-        .set_nonblocking(true)
-        .expect("cannot set non blocking true");
+    // init a token counter
+    let mut token_counter = Token::default();
+    // setup the kqueue
+    let mut poll = Poll::init()?;
+    
+    let mut events = Events::with_capacity(64);
+    let mut registry = HashMap::<Token, Connection>::new();
 
-    let listener_event = new_kevent(
-        listener.as_raw_fd() as usize,
-        libc::EVFILT_READ,
-        libc::EV_ADD | libc::EV_ENABLE,
-    );
+    // Bind a tcp listener to `127.0.0.1:6969`
+    // Make the listener non blocking
+    let listener = std::net::TcpListener::bind("127.0.0.1:6969")?;
+    listener.set_nonblocking(true)?;
 
-    registry.insert(listener.as_raw_fd(), Connection::Listener(listener));
-    let kq_fd: libc::c_int = unsafe { libc::kqueue() };
+    // Bind a udp socket to `127.0.0.1:6970`
+    // Make the socket non blocking
+    let udp_socket = std::net::UdpSocket::bind("127.0.0.1:6970")?;
+    udp_socket.set_nonblocking(true)?;
 
-    let mut changelist = Vec::<libc::kevent>::new();
-    changelist.push(listener_event);
+    // register read intreast for the tcp listener
+    let next_token = token_counter.incr();
+    poll.register(next_token, listener.as_raw_fd(), libc::EVFILT_READ)?;
+    registry.insert(next_token, Connection::TcpListener(listener));
 
-    const NUM_EVENTS: libc::c_int = 64;
-    let mut eventlist = [empty_kevent(); NUM_EVENTS as usize];
+    // register read intreast for the udp socket
+    let next_token = token_counter.incr();
+    poll.register(next_token, udp_socket.as_raw_fd(), libc::EVFILT_READ)?;
+    registry.insert(next_token, Connection::UdpSocket(udp_socket));
 
-    unsafe {
-        loop {
-            let n_events = libc::kevent(
-                kq_fd,
-                changelist.as_ptr(),
-                changelist.len() as i32,
-                eventlist.as_mut_ptr(),
-                NUM_EVENTS,
-                std::ptr::null(),
-            );
+    loop {
+        poll.poll(&mut events, None)?;
 
-            changelist.clear();
-
-            if n_events > 0 {
-                process_events(&mut eventlist, n_events, &mut registry, &mut changelist);
-            }
+        if !events.is_empty() {
+            process_events(&mut poll, &mut events, &mut token_counter, &mut registry)?;
         }
     }
 }
