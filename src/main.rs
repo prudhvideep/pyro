@@ -84,7 +84,6 @@ fn process_events(
 }
 
 fn main() -> io::Result<()> {
-
     // init a token counter
     let mut token_counter = Token::default();
     // setup the kqueue
