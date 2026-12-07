@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
 
-use pyro::poll::{Events, Poll, Token, Waker};
+use pyro::poll::{Events, Poll, Token};
+use pyro::pool::BlockingPool;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -12,7 +12,6 @@ enum Source {
     TcpListener(std::net::TcpListener),
     TcpStream(std::net::TcpStream),
     UdpSocket(std::net::UdpSocket),
-    FileIo,
 }
 
 fn process_events(
@@ -26,6 +25,11 @@ fn process_events(
     let mut buf: [u8; 1024] = [0; 1024];
 
     for event in events.iter() {
+        // drain all the waker events
+        for waker_event in events.iter().filter(|e| e.filter == libc::EVFILT_USER) {
+            println!("waker event {:?}", waker_event)
+        }
+
         if let Some(conn) = registry.get_mut(&Token::from(event.udata.addr())) {
             match conn {
                 Source::TcpListener(listener) => {
@@ -78,9 +82,6 @@ fn process_events(
                         },
                     }
                 },
-                Source::FileIo => {
-                    println!("Woken from the thread")
-                },
             }
         }
     }
@@ -97,25 +98,11 @@ fn main() -> io::Result<()> {
     // setup the kqueue
     let mut poll = Poll::init()?;
 
+    // init a threadpool to execute blocking tasks
+    let mut pool = BlockingPool::try_new(12, &poll)?;
+
     let mut events = Events::with_capacity(64);
     let mut registry = HashMap::<Token, Source>::new();
-
-    let waker = Arc::new(Waker::try_new(&poll)?);
-    let worker_waker = Arc::<Waker>::clone(&waker);
-    registry.insert(Token::WAKER_RESERVED_TOKEN, Source::FileIo);
-
-    std::thread::spawn(move || {
-        // sleep for 2 sec
-        // wake the event loop
-
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            println!("Calling wake");
-            if let Err(e) = worker_waker.wake() {
-                eprintln!("{}", e)
-            }
-        }
-    });
 
     // Bind a tcp listener to `127.0.0.1:6969`
     // Make the listener non blocking
@@ -146,6 +133,12 @@ fn main() -> io::Result<()> {
         libc::EV_ADD | libc::EV_ENABLE,
     )?;
     registry.insert(next_token, Source::UdpSocket(udp_socket));
+
+    for i in 1..=10 {
+        let mut path = PathBuf::from("/Users/prudhvi/Code/Rust/pyro");
+        path.push(format!("test_file{i}"));
+        pool.submit(pyro::pool::RequestKind::FileRead(path));
+    }
 
     loop {
         poll.poll(&mut events, None)?;
