@@ -142,12 +142,16 @@ impl BlockingPool {
             let waker_clone = Arc::clone(&waker);
             let queue_clone = Arc::clone(&queue);
 
-            let handle = std::thread::spawn(move || -> Result<(), io::Error> {
-                let job = queue_clone.pop();
+            let handle = std::thread::spawn(move || {
+                loop {
+                    let job = queue_clone.pop();
 
-                Self::handle_request(job.request)?;
+                    #[allow(unused)]
+                    Self::handle_request(job.request);
 
-                waker_clone.wake()
+                    #[allow(unused)]
+                    waker_clone.wake();
+                }
             });
 
             workers.push(handle);

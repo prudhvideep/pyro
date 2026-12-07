@@ -24,12 +24,12 @@ fn process_events(
     // allocated in the function frame and reused
     let mut buf: [u8; 1024] = [0; 1024];
 
-    for event in events.iter() {
-        // drain all the waker events
-        for waker_event in events.iter().filter(|e| e.filter == libc::EVFILT_USER) {
-            println!("waker event {:?}", waker_event)
-        }
+    // drain all the waker events
+    for waker_event in events.iter().filter(|e| e.filter == libc::EVFILT_USER) {
+        println!("waker event {:?}", waker_event)
+    }
 
+    for event in events.iter() {
         if let Some(conn) = registry.get_mut(&Token::from(event.udata.addr())) {
             match conn {
                 Source::TcpListener(listener) => {
